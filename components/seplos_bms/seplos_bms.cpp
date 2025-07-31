@@ -27,6 +27,10 @@ void SeplosBms::on_telemetry_data_(const std::vector<uint8_t> &data) {
     return (uint16_t(data[i + 0]) << 8) | (uint16_t(data[i + 1]) << 0);
   };
 
+  auto seplos_get_24bit = [&](size_t i) -> uint32_t {
+    return (uint32_t(data[i + 0]) << 16) | (uint32_t(data[i + 1]) << 8) | (uint32_t(data[i + 2]) << 0);
+  };
+
   ESP_LOGI(TAG, "Telemetry frame (%d bytes) received", data.size());
   ESP_LOGVV(TAG, "  %s", format_hex_pretty(&data.front(), data.size()).c_str());
 
@@ -47,7 +51,7 @@ void SeplosBms::on_telemetry_data_(const std::vector<uint8_t> &data) {
   //   7      0x01           Command group
   ESP_LOGV(TAG, "Command group: %d", data[6]); // was 7
   //   8      0x10           Number of cells                  16
-  uint8_t cells = (this->override_cell_count_) ? this->override_cell_count_ : data[7]; // was 8
+  uint8_t cells = (this->override_cell_count_) ? this->override_cell_count_ : data[8]; // was 8
 
   ESP_LOGV(TAG, "Number of cells: %d", cells);
   //   9      0x0C 0xD7      Cell voltage 1                   3287 * 0.001f = 3.287         V
@@ -60,7 +64,7 @@ void SeplosBms::on_telemetry_data_(const std::vector<uint8_t> &data) {
   uint8_t min_voltage_cell = 0;
   uint8_t max_voltage_cell = 0;
   for (uint8_t i = 0; i < std::min((uint8_t) 16, cells); i++) {
-    float cell_voltage = (float) seplos_get_16bit(8 + (i * 2)) * 0.001f;
+    float cell_voltage = (float) seplos_get_16bit(9 + (i * 2)) * 0.001f;
     average_cell_voltage = average_cell_voltage + cell_voltage;
     if (cell_voltage < min_cell_voltage) {
       min_cell_voltage = cell_voltage;
@@ -81,7 +85,7 @@ void SeplosBms::on_telemetry_data_(const std::vector<uint8_t> &data) {
   this->publish_state_(this->delta_cell_voltage_sensor_, max_cell_voltage - min_cell_voltage);
   this->publish_state_(this->average_cell_voltage_sensor_, average_cell_voltage);
 
-  uint8_t offset = 8 + (cells * 2);
+  uint8_t offset = 9 + (cells * 2);
 
   //   41     0x06           Number of temperatures           6                             V
   uint8_t temperature_sensors = data[offset];
@@ -100,11 +104,12 @@ void SeplosBms::on_telemetry_data_(const std::vector<uint8_t> &data) {
   offset = offset + 1 + (temperature_sensors * 2);
 
   //   54     0xFD 0x5C      Charge/discharge current         signed int?                   A
+
   float current = (float) ((int16_t) seplos_get_16bit(offset)) * 0.1f;
   this->publish_state_(this->current_sensor_, current);
 
   //   56     0x14 0xA0      Total battery voltage            5280 * 0.01f = 52.80          V
-  float total_voltage = (float) seplos_get_16bit(offset + 2) * 0.01f;
+  float total_voltage = (float) seplos_get_16bit(offset + 2) * 0.001f;
   this->publish_state_(this->total_voltage_sensor_, total_voltage);
 
   float power = total_voltage * current;
@@ -112,28 +117,34 @@ void SeplosBms::on_telemetry_data_(const std::vector<uint8_t> &data) {
   this->publish_state_(this->charging_power_sensor_, std::max(0.0f, power));               // 500W vs 0W -> 500W
   this->publish_state_(this->discharging_power_sensor_, std::abs(std::min(0.0f, power)));  // -500W vs 0W -> 500W
 
-  //   58     0x34 0x4E      Residual capacity                13390 * 0.01f = 133.90        Ah
-  this->publish_state_(this->residual_capacity_sensor_, (float) seplos_get_16bit(offset + 4) * 0.01f);
+  ESP_LOGV(TAG, "User defined: %d", data[offset + 6]);
+  if (data[offset + 6] == 2) {
+    //   58     0x34 0x4E      Residual capacity                13390 * 0.01f = 133.90        Ah
+    this->publish_state_(this->residual_capacity_sensor_, (float) seplos_get_16bit(offset + 4) * 0.001f);
 
-  //   60     0x0A           Custom number                    10
-  //   61     0x42 0x68      Battery capacity                 17000 * 0.01f = 170.00        Ah
-  this->publish_state_(this->battery_capacity_sensor_, (float) seplos_get_16bit(offset + 7) * 0.01f);
+    //   60     0x0A           Custom number                    10
+    //   61     0x42 0x68      Battery capacity                 17000 * 0.01f = 170.00        Ah
+    this->publish_state_(this->battery_capacity_sensor_, (float) seplos_get_16bit(offset + 7) * 0.001f);
+  } else{
+    this->publish_state_(this->residual_capacity_sensor_, (float) seplos_get_24bit(offset + 11) * 0.001f);
+    this->publish_state_(this->battery_capacity_sensor_, (float) seplos_get_24bit(offset + 14) * 0.001f);
+  }
 
   //   67     0x00 0x46      Number of cycles                 70
   this->publish_state_(this->charging_cycles_sensor_, (float) seplos_get_16bit(offset + 9));
 
     //   63     0x03 0x13      Stage of charge                         %
-  this->publish_state_(this->state_of_charge_sensor_, (float) (uint8_t(data[offset + 11])));
+  //this->publish_state_(this->state_of_charge_sensor_, (float) (uint8_t(data[offset + 11])));
 
   //   69     0x03 0xE8      State of health                           %
-  this->publish_state_(this->state_of_health_sensor_, (float) (uint8_t(data[offset + 12])));
+  //this->publish_state_(this->state_of_health_sensor_, (float) (uint8_t(data[offset + 12])));
 
   if (data.size() < offset + 17 + 2) {
     return;
   }
 
   //   71     0x14 0x9F      Port voltage                     5279 * 0.01f = 52.79          V
-  this->publish_state_(this->port_voltage_sensor_, (float) seplos_get_16bit(offset + 17) * 0.01f);
+  //this->publish_state_(this->port_voltage_sensor_, (float) seplos_get_16bit(offset + 17) * 0.01f);
 
   //   73     0x00 0x00      Reserved
   //   75     0x00 0x00      Reserved
