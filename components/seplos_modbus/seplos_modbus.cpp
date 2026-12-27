@@ -1,6 +1,7 @@
 #include "seplos_modbus.h"
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
+#include "esphome/core/alloc_helpers.h"
 
 namespace esphome {
 namespace seplos_modbus {
